@@ -34,6 +34,21 @@ package NextRelease {
     sub after_release ($self, @) {} # noop
 }
 
+package MetaProvides::Package {
+    use Moose;
+    extends 'Dist::Zilla::Plugin::MetaProvides::Package';
+    sub _can_index ($self, $package) {
+        state @no_index = (
+            'Parallel::Pipes::Impl',
+            'Parallel::Pipes::Here',
+            'Parallel::Pipes::There',
+            'Parallel::Pipes::Impl::NoFork',
+        );
+        return if grep { $_ eq $package } @no_index;
+        return 1;
+    }
+}
+
 my @prereq = (
     [ Prereqs => 'ConfigureRequires' ] => [
         'Module::Build::Tiny' => '0.053',
@@ -44,13 +59,6 @@ my @prereq = (
     [ Prereqs => 'TestRequires' ] => [
         'Test::More' => '0.98',
     ],
-);
-
-my @no_index = (
-    'Parallel::Pipes::Impl',
-    'Parallel::Pipes::Here',
-    'Parallel::Pipes::There',
-    'Parallel::Pipes::Impl::NoFork',
 );
 
 my @plugin = (
@@ -64,7 +72,7 @@ my @plugin = (
     'Git::Check' => [ allow_dirty => 'Changes', allow_dirty => 'META.json' ],
     'GithubMeta' => [ issues => 1 ],
     'ReadmeAnyFromPod' => [ type => 'markdown', filename => 'README.md', location => 'root' ],
-    'MetaProvides::Package' => [ inherit_version => 0, inherit_missing => 0 ],
+    '=MetaProvides::Package' => [ inherit_version => 0, inherit_missing => 0 ],
     'MetaJSON' => [],
     'Metadata' => [ x_static_install => 1 ],
     'Git::Contributors' => [],
@@ -75,8 +83,6 @@ my @plugin = (
     'Git::Commit' => [ commit_msg => '%v%t', allow_dirty => 'Changes', allow_dirty => 'META.json', allow_dirty_match => '\.pm$' ],
     'Git::Tag' => [ tag_format => '%v%t', tag_message => '%v%t' ],
     'Git::Push' => [],
-    'MetaNoIndex' => [ map { (package => $_) } @no_index ],
-
 );
 
 my @config = (

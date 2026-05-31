@@ -13,14 +13,6 @@
       "version" : 2
    },
    "name" : "Parallel-Pipes",
-   "no_index" : {
-      "package" : [
-         "Parallel::Pipes::Here",
-         "Parallel::Pipes::Impl",
-         "Parallel::Pipes::Impl::NoFork",
-         "Parallel::Pipes::There"
-      ]
-   },
    "prereqs" : {
       "configure" : {
          "requires" : {
@@ -65,7 +57,7 @@
       "Shoichi Kaji <skaji@outlook.com>"
    ],
    "x_generated_by_perl" : "v5.42.2",
-   "x_serialization_backend" : "Cpanel::JSON::XS version 4.40",
+   "x_serialization_backend" : "Cpanel::JSON::XS version 4.41",
    "x_spdx_expression" : "Artistic-1.0-Perl OR GPL-1.0-or-later",
    "x_static_install" : 1
 }
