@@ -17,11 +17,22 @@ sub run ($class, %argv) {
     my $init_work = $argv{init_work};
     my $idle_tick = $argv{idle_tick};
     my $idle_work = $argv{idle_work};
+    my $spawn = $argv{spawn};
+
+    # A spawned worker runs the program again and arrives here with the same
+    # $work, so it serves tasks instead of starting workers of its own.
+    if ($spawn and $num > 1 and Parallel::Pipes->is_worker) {
+        Parallel::Pipes->serve($work);
+        exit 0;
+    }
 
     my $pipes = Parallel::Pipes->new(
         $num,
         $work,
-        $idle_tick ? { idle_tick => $idle_tick, idle_work => $idle_work } : (),
+        {
+            ($idle_tick ? (idle_tick => $idle_tick, idle_work => $idle_work) : ()),
+            ($spawn ? (spawn => $spawn) : ()),
+        },
     );
     $init_work->($pipes) if $init_work;
     while (1) {
@@ -76,7 +87,7 @@ sub map ($class, %argv) {
         my ($index, $result) = $item->@*;
         $result[$index] = $result;
     };
-    $class->run(num => $orig_num, work => $work, tasks => \@task, after_work => $after_work);
+    $class->run(num => $orig_num, work => $work, tasks => \@task, after_work => $after_work, spawn => $argv{spawn});
     @result;
 }
 
@@ -142,6 +153,25 @@ C<run> is a more generic form of C<map>. In fact, we can write C<map> by using C
     after_work => sub ($item) { push @result, $item },
   );
 
+
+=head2 spawn
+
+Both methods take an optional C<spawn> argument, which starts the workers
+as new processes instead of forking them, as Windows requires:
+
+  my @result = Parallel::Pipes::App->map(
+    num => $num,
+    work => $work,
+    tasks => \@task,
+    spawn => [$^X, $0, @args],
+  );
+
+The workers run the program again. When one of them reaches the C<map> or
+C<run> call with the same C<spawn> argument, it serves tasks there with
+C<work>, and then exits instead of returning. A program that calls these
+methods more than once in spawn mode has to make the workers reach the
+right call, for example with an argument in C<spawn>. See
+L<Parallel::Pipes/"SPAWN MODE">.
 
 =head1 COPYRIGHT AND LICENSE
 

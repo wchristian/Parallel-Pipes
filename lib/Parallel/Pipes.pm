@@ -8,6 +8,11 @@ use IO::Handle;
 use IO::Select;
 
 use constant WIN32 => $^O eq 'MSWin32';
+use constant WORKER_ENV => 'PERL_PARALLEL_PIPES_WORKER';
+
+# Take the worker marker out of %ENV as soon as the module loads, so that
+# the programs a worker runs (builds, tests) don't see it.
+my $WORKER = delete $ENV{+WORKER_ENV};
 
 package Parallel::Pipes::Impl {
     use Storable ();
@@ -34,6 +39,10 @@ package Parallel::Pipes::Impl {
         while ($offset < $size) {
             my $len = sysread $fh, $self->{buf}, 65536, $offset;
             if (!defined $len) {
+                # Treat a reset or aborted connection as EOF: a spawned worker
+                # whose parent is gone gets one of these errors, where a pipe
+                # would give EOF. Cygwin reports ECONNABORTED.
+                last if $!{ECONNRESET} or $!{ECONNABORTED};
                 die $!;
             } elsif ($len == 0) {
                 last;
@@ -50,6 +59,10 @@ package Parallel::Pipes::Impl {
         while ($size) {
             my $len = syswrite $fh, $data, $size, $offset;
             if (!defined $len) {
+                # Stop writing to a reset or aborted connection, as Windows
+                # gives when the other side is gone; the next read then
+                # gives EOF.
+                last if $!{ECONNRESET} or $!{ECONNABORTED};
                 die $!;
             } elsif ($len == 0) {
                 last;
@@ -113,23 +126,165 @@ package Parallel::Pipes::Impl::NoFork {
 }
 
 sub new ($class, $number, $work, $option = undef) {
-    if (WIN32 and $number != 1) {
-        die "The number of pipes must be 1 under WIN32 environment.\n";
+    $option ||= {};
+    my $spawn = $option->{spawn};
+    if ($spawn and $number != 1) {
+        die "The 'spawn' option must be an array reference.\n" if ref $spawn ne 'ARRAY';
+        die "Spawned workers cannot spawn workers of their own; call serve() in them.\n" if $class->is_worker;
+        die "Windows allows at most 64 spawned workers.\n" if WIN32 and $number > 64;
+    } elsif (WIN32 and $number != 1) {
+        die "The number of pipes must be 1 under WIN32 environment, unless the 'spawn' option is given.\n";
     }
     my $self = bless {
         work => $work,
         number => $number,
         no_fork => $number == 1,
         pipes => {},
-        option => $option || {},
+        option => $option,
     }, $class;
 
     if ($self->no_fork) {
         $self->{pipes}{-1} = Parallel::Pipes::Impl::NoFork->new(pid => -1, work => $self->{work});
+    } elsif ($spawn) {
+        $self->_spawn($number);
     } else {
         $self->_fork for 1 .. $number;
     }
     $self;
+}
+
+sub is_worker ($class) { defined $WORKER }
+
+sub serve ($class, $work) {
+    die "This process was not started as a Parallel::Pipes worker.\n" if !defined $WORKER;
+    my ($port, $token, $id) = split /:/, $WORKER;
+    undef $WORKER;
+    require IO::Socket::INET;
+    my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp')
+        or die "Worker $id cannot connect to 127.0.0.1:$port: $@\n";
+    _no_inherit($sock);
+    syswrite $sock, pack 'A32 N', $token, $id;
+    my $there = Parallel::Pipes::There->new(read_fh => $sock, write_fh => $sock);
+    while (my $read = $there->read) {
+        $there->write( $work->($read->{data}) );
+    }
+    close $sock;
+    return;
+}
+
+# Spawn mode: start each worker as a new process running $option->{spawn},
+# and let it connect back to a socket listening on 127.0.0.1. Windows has no
+# fork(2), and its select() only works on sockets.
+sub _spawn ($self, $number) {
+    require IO::Socket::INET;
+    require POSIX;
+    my $listen = IO::Socket::INET->new(
+        Listen => $number, LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp',
+    ) or die "Cannot listen on 127.0.0.1: $@\n";
+    _no_inherit($listen);
+    my $token = _token();
+    my %pending;
+    my $ok = eval {
+        for my $id (1 .. $number) {
+            local $ENV{+WORKER_ENV} = join ':', $listen->sockport, $token, $id;
+            $pending{$id} = _start_process($self->{option}{spawn}->@*);
+        }
+        $self->_accept_workers($listen, $token, \%pending);
+        1;
+    };
+    if (!$ok) {
+        my $error = $@;
+        my @pid = ((values %pending), (map { $_->{pid} } $self->pipes));
+        kill KILL => @pid;
+        waitpid $_, 0 for @pid;
+        $self->{pipes} = {};
+        die $error;
+    }
+    $self->{spawned} = 1;
+}
+
+sub _token () {
+    if (WIN32) {
+        require Win32;
+        # A random (version 4) GUID from CoCreateGuid, as 32 hex digits.
+        (my $hex = Win32::GuidGen()) =~ tr/0-9A-F//cd;
+        return $hex;
+    }
+    open my $fh, '<:raw', '/dev/urandom' or die "Cannot open /dev/urandom: $!\n";
+    sysread $fh, my $bytes, 16;
+    return unpack 'H32', $bytes;
+}
+
+sub _start_process (@cmd) {
+    if (WIN32) {
+        require Win32;
+        # A parent without a console (wperl, GUI programs) makes Windows give
+        # each console program it starts a console window of its own, so
+        # start the workers with hidden windows. Workers that share the
+        # parent's console are not affected.
+        my $show = Win32::SetChildShowWindow(0);
+        my $pid = system { $cmd[0] } 1, @cmd;
+        Win32::SetChildShowWindow($show);
+        die "Cannot start $cmd[0]: $!\n" if $pid <= 0;
+        return $pid;
+    }
+    my $pid = fork // die "fork failed: $!\n";
+    if ($pid == 0) {
+        exec { $cmd[0] } @cmd or warn "Cannot exec $cmd[0]: $!\n";
+        POSIX::_exit(255);
+    }
+    return $pid;
+}
+
+sub _accept_workers ($self, $listen, $token, $pending) {
+    my $deadline = time + 60;
+    my $select = IO::Select->new($listen);
+    while ($pending->%*) {
+        die "Workers @{[sort keys $pending->%*]} did not connect within 60 seconds.\n" if time > $deadline;
+        if (!$select->can_read(0.5)) {
+            for my $id (keys $pending->%*) {
+                next if waitpid($pending->{$id}, POSIX::WNOHANG()) <= 0;
+                die "Worker $id exited with status $? before connecting.\n";
+            }
+            next;
+        }
+        my $sock = $listen->accept or next;
+        my $id = _handshake($sock, $token);
+        my $pid = defined $id ? delete $pending->{$id} : undef;
+        if (!$pid) {
+            close $sock;
+            next;
+        }
+        _no_inherit($sock);
+        $self->{pipes}{$pid} = Parallel::Pipes::Here->new(pid => $pid, read_fh => $sock, write_fh => $sock);
+    }
+}
+
+# Read the worker's greeting, the shared token and its id, before anything
+# is thawed from the connection, so that Storable::thaw only sees data from
+# our own workers, not from any local process that connects to the port.
+sub _handshake ($sock, $token) {
+    my $select = IO::Select->new($sock);
+    my $buf = '';
+    while (length $buf < 36) {
+        return if !$select->can_read(5);
+        my $len = sysread $sock, $buf, 36 - length $buf, length $buf;
+        return if !$len;
+    }
+    my ($got, $id) = unpack 'A32 N', $buf;
+    return $got eq $token ? $id : undef;
+}
+
+# Make sockets non-inheritable on Windows, because perl starts every child
+# process with handle inheritance on, so a worker's build commands would
+# hold copies of its socket, and the parent would not see EOF when the
+# worker dies. On Unix, perl already sets close-on-exec on them.
+sub _no_inherit ($fh) {
+    return if !WIN32;
+    require Win32API::File;
+    Win32API::File::SetHandleInformation(
+        Win32API::File::FdGetOsFHandle(fileno $fh), Win32API::File::HANDLE_FLAG_INHERIT(), 0,
+    ) or die "Cannot make a socket non-inheritable: $^E\n";
 }
 
 sub no_fork ($self) { $self->{no_fork} }
@@ -197,7 +352,18 @@ sub is_written ($self) {
 sub close ($self) {
     return if $self->no_fork;
 
+    # Shut the sockets of spawned workers down explicitly, so that they see
+    # EOF even where another process holds an inherited copy of a socket.
+    if ($self->{spawned}) {
+        shutdown $_->{write_fh}, 2 for $self->pipes;
+    }
     close $_ for map { ($_->{write_fh}, $_->{read_fh}) } $self->pipes;
+    # Reap spawned workers by pid, because on Windows, perl's wait() fails
+    # with 64 children (MsgWaitForMultipleObjects takes at most 63 handles).
+    if ($self->{spawned}) {
+        waitpid $_, 0 for keys $self->{pipes}->%*;
+        $self->{pipes} = {};
+    }
     while ($self->{pipes}->%*) {
         my $pid = wait;
         if (delete $self->{pipes}{$pid}) {
@@ -287,6 +453,73 @@ or L<eg directory|https://github.com/skaji/Parallel-Pipes/tree/main/eg> for real
 
 =end html
 
+=head1 SPAWN MODE
+
+Windows has no C<fork(2)>, so there Parallel::Pipes needs a command that
+starts the program again, and runs each worker as a new process:
+
+  my $pipes = Parallel::Pipes->new(5, $work, { spawn => [$^X, $0, @args] });
+
+The workers connect back to the parent over TCP on 127.0.0.1, so the
+program must notice that it runs as a worker, and serve tasks instead of
+doing its usual work:
+
+  if (Parallel::Pipes->is_worker) {
+    Parallel::Pipes->serve($work);
+    exit;
+  }
+
+L<Parallel::Pipes::App> does this part by itself.
+
+Spawn mode works on other platforms too, with C<fork(2)> and C<exec(2)>,
+which is mainly useful for testing a program in it.
+
+Things to keep in mind:
+
+=over 4
+
+=item *
+
+Workers do not inherit the parent's state, as forked ones do. They run the
+program from the start until they reach C<serve>, and only know what the
+program sets up on the way. So the command has to repeat what makes the
+program take that way: C<-I> options for C<@INC>, the absolute path of the
+script in case it changes directories, and arguments that C<@ARGV> may no
+longer hold. Work that only the parent needs can be skipped in workers
+with C<is_worker>.
+
+=item *
+
+The parent passes a port and a random token to each worker in the
+environment variable C<PERL_PARALLEL_PIPES_WORKER>, which Parallel::Pipes
+removes from C<%ENV> when it is loaded, so the programs a worker runs don't
+see it. Nothing is read from a connection before the worker has sent the
+token.
+
+=item *
+
+On Windows, a parent can start at most 64 workers. They share the parent's
+console, so Ctrl+C stops them together with the parent. When the parent has
+no console, as under F<wperl.exe>, the console windows that Windows gives
+the workers are hidden.
+
+=back
+
+=head1 METHODS FOR SPAWNED WORKERS
+
+=head2 is_worker
+
+  my $bool = Parallel::Pipes->is_worker;
+
+Returns true in a process that Parallel::Pipes started in spawn mode, until
+it calls C<serve>.
+
+=head2 serve
+
+  Parallel::Pipes->serve($work);
+
+Connects to the parent and runs C<$work> for each task it sends, until the
+parent closes the connection or is gone. Call C<exit> afterwards.
 
 =head1 ARTIFACT ATTESTATIONS
 
